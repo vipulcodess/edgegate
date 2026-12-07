@@ -6,7 +6,8 @@
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
     "ENVIRONMENT": "development",
-    "SERVICE_NAME": "edgegate"
+    "SERVICE_NAME": "edgegate",
+    "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1"
   },
   "observability": {
     "enabled": true,

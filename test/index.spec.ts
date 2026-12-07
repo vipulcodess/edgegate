@@ -17,7 +17,7 @@ describe("EdgeGate Worker", () => {
       name: "edgegate",
       version: "0.1.0",
       status: "ok",
-      endpoints: ["/health"],
+      endpoints: ["/health", "/v1/chat/completions"],
     });
   });
 

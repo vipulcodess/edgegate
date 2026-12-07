@@ -1,40 +1,24 @@
-export interface HealthPayload {
-  status: "ok";
-  service: string;
-  environment: string;
-  timestamp: string;
-}
+import { handleChatCompletions, jsonError } from "./proxy/openrouter";
+import type {
+  ErrorPayload,
+  HealthPayload,
+  ServiceInfoPayload,
+  WorkerEnv,
+} from "./types";
 
-export interface ServiceInfoPayload {
-  name: string;
-  version: string;
-  status: "ok";
-  endpoints: string[];
-}
+export type { ErrorPayload, HealthPayload, ServiceInfoPayload, WorkerEnv };
 
-export interface ErrorPayload {
-  error: {
-    code: string;
-    message: string;
-  };
-}
-
-function jsonError(code: string, message: string, status: number, headers?: HeadersInit): Response {
-  const payload: ErrorPayload = { error: { code, message } };
-  return Response.json(payload, { status, headers });
-}
-
-function handleGetRoot(env: Env): Response {
+function handleGetRoot(env: WorkerEnv): Response {
   const payload: ServiceInfoPayload = {
     name: env.SERVICE_NAME || "edgegate",
     version: "0.1.0",
     status: "ok",
-    endpoints: ["/health"],
+    endpoints: ["/health", "/v1/chat/completions"],
   };
   return Response.json(payload, { status: 200 });
 }
 
-function handleGetHealth(env: Env): Response {
+function handleGetHealth(env: WorkerEnv): Response {
   const payload: HealthPayload = {
     status: "ok",
     service: env.SERVICE_NAME || "edgegate",
@@ -45,7 +29,7 @@ function handleGetHealth(env: Env): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -57,6 +41,15 @@ export default {
           });
         }
         return pathname === "/health" ? handleGetHealth(env) : handleGetRoot(env);
+      }
+
+      if (pathname === "/v1/chat/completions") {
+        if (request.method !== "POST") {
+          return jsonError("method_not_allowed", `Method ${request.method} not allowed`, 405, {
+            Allow: "POST",
+          });
+        }
+        return await handleChatCompletions(request, env);
       }
 
       return jsonError("not_found", `Route ${pathname} not found`, 404);
@@ -74,4 +67,4 @@ export default {
       return jsonError("internal_error", "Internal server error", 500);
     }
   },
-} satisfies ExportedHandler<Env>;
+} satisfies ExportedHandler<WorkerEnv>;
