@@ -1,5 +1,25 @@
 export interface WorkerEnv extends Env {
   OPENROUTER_API_KEY?: string;
+  FALLBACK_MODELS?: string;
+}
+
+export interface AttemptTelemetry {
+  attempt: number;
+  model: string;
+  status: number | null;
+  latencyMs: number;
+  outcome: "success" | "retryable_error" | "non_retryable_error" | "network_error";
+  error?: string;
+}
+
+export interface RoutingTelemetry {
+  requestId: string;
+  primaryModel: string;
+  selectedModel: string;
+  fallbackUsed: boolean;
+  totalAttempts: number;
+  totalLatencyMs: number;
+  attempts: AttemptTelemetry[];
 }
 
 export interface HealthPayload {
@@ -35,6 +55,7 @@ export interface ChatMessage {
 export interface ChatCompletionRequest {
   model: string;
   messages: ChatMessage[];
+  fallback_models?: string[];
   stream?: boolean;
   temperature?: number;
   max_tokens?: number;

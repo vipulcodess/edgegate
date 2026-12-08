@@ -1,4 +1,17 @@
-import type { ChatCompletionRequest, ErrorPayload, WorkerEnv } from "../types";
+import type {
+  AttemptTelemetry,
+  ChatCompletionRequest,
+  ErrorPayload,
+  RoutingTelemetry,
+  WorkerEnv,
+} from "../types";
+import {
+  applyTelemetryHeaders,
+  buildRoutingTelemetry,
+  isRetryableStatus,
+  logRoutingTelemetry,
+  resolveModelChain,
+} from "./fallback";
 
 const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
@@ -86,6 +99,22 @@ async function parseAndValidateChatRequest(
     };
   }
 
+  if (raw.fallback_models !== undefined) {
+    if (
+      !Array.isArray(raw.fallback_models) ||
+      raw.fallback_models.some((item) => typeof item !== "string" || item.trim().length === 0)
+    ) {
+      return {
+        ok: false,
+        response: jsonError(
+          "invalid_request",
+          "Field 'fallback_models' must be an array of non-empty strings",
+          400,
+        ),
+      };
+    }
+  }
+
   return { ok: true, data: raw as ChatCompletionRequest };
 }
 
@@ -113,21 +142,28 @@ function buildUpstreamHeaders(
   return headers;
 }
 
-function buildProxyHeaders(requestId: string, contentType: string): Headers {
-  return new Headers({
+function buildProxyHeaders(
+  requestId: string,
+  contentType: string,
+  telemetry: RoutingTelemetry,
+): Headers {
+  const headers = new Headers({
     "Content-Type": contentType,
     "X-EdgeGate-Request-Id": requestId,
     "X-EdgeGate-Upstream": "openrouter",
   });
+  applyTelemetryHeaders(headers, telemetry);
+  return headers;
 }
 
 function createSsePassthroughResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   status: number,
   requestId: string,
+  telemetry: RoutingTelemetry,
 ): Response {
   const stream = upstreamBody.pipeThrough(new TransformStream<Uint8Array, Uint8Array>());
-  const headers = buildProxyHeaders(requestId, "text/event-stream; charset=utf-8");
+  const headers = buildProxyHeaders(requestId, "text/event-stream; charset=utf-8", telemetry);
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
   headers.set("X-Accel-Buffering", "no");
@@ -154,53 +190,166 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
   const isStreaming = parsed.data.stream === true;
   const baseUrl = (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, "");
   const upstreamUrl = `${baseUrl}/chat/completions`;
+  const { fallback_models: requestFallbacks, ...forwardPayload } = parsed.data;
+  const primaryModel = parsed.data.model.trim();
+  const modelChain = resolveModelChain(
+    primaryModel,
+    requestFallbacks,
+    request.headers.get("X-EdgeGate-Fallback-Models"),
+    env.FALLBACK_MODELS,
+  );
 
-  let upstreamResponse: Response;
-  try {
-    upstreamResponse = await fetch(upstreamUrl, {
-      method: "POST",
-      headers: buildUpstreamHeaders(request, env, apiKey, isStreaming),
-      body: JSON.stringify(parsed.data),
-      signal: request.signal,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Failed to reach upstream provider";
-    console.error(
-      JSON.stringify({
-        level: "error",
-        message: "openrouter_fetch_failed",
-        requestId,
-        model: parsed.data.model,
+  const requestStart = Date.now();
+  const attempts: AttemptTelemetry[] = [];
+
+  for (let index = 0; index < modelChain.length; index++) {
+    const model = modelChain[index]!;
+    const attemptNumber = index + 1;
+    const hasMoreFallbacks = index < modelChain.length - 1;
+    const attemptStart = Date.now();
+
+    let upstreamResponse: Response;
+    try {
+      upstreamResponse = await fetch(upstreamUrl, {
+        method: "POST",
+        headers: buildUpstreamHeaders(request, env, apiKey, isStreaming),
+        body: JSON.stringify({ ...forwardPayload, model }),
+        signal: request.signal,
+      });
+    } catch (error) {
+      const latencyMs = Date.now() - attemptStart;
+      const message = error instanceof Error ? error.message : "Failed to reach upstream provider";
+      attempts.push({
+        attempt: attemptNumber,
+        model,
+        status: null,
+        latencyMs,
+        outcome: "network_error",
         error: message,
-      }),
-    );
-    return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, {
-      "X-EdgeGate-Request-Id": requestId,
-    });
-  }
+      });
+      console.error(
+        JSON.stringify({
+          level: "error",
+          message: "openrouter_fetch_failed",
+          requestId,
+          model,
+          attempt: attemptNumber,
+          error: message,
+        }),
+      );
 
-  if (!upstreamResponse.ok) {
+      if (!request.signal.aborted && hasMoreFallbacks) {
+        continue;
+      }
+
+      const telemetry = buildRoutingTelemetry(
+        requestId,
+        primaryModel,
+        model,
+        attempts,
+        Date.now() - requestStart,
+      );
+      logRoutingTelemetry(telemetry);
+      const errorHeaders = new Headers({ "X-EdgeGate-Request-Id": requestId });
+      applyTelemetryHeaders(errorHeaders, telemetry);
+      return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
+    }
+
+    const latencyMs = Date.now() - attemptStart;
+
+    if (!upstreamResponse.ok) {
+      const retryable = isRetryableStatus(upstreamResponse.status);
+      attempts.push({
+        attempt: attemptNumber,
+        model,
+        status: upstreamResponse.status,
+        latencyMs,
+        outcome: retryable ? "retryable_error" : "non_retryable_error",
+      });
+
+      if (retryable && hasMoreFallbacks) {
+        await upstreamResponse.body?.cancel().catch(() => {});
+        continue;
+      }
+
+      const telemetry = buildRoutingTelemetry(
+        requestId,
+        primaryModel,
+        model,
+        attempts,
+        Date.now() - requestStart,
+      );
+      logRoutingTelemetry(telemetry);
+      const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
+      const headers = buildProxyHeaders(requestId, contentType, telemetry);
+      return new Response(upstreamResponse.body, {
+        status: upstreamResponse.status,
+        headers,
+      });
+    }
+
+    if (isStreaming && !upstreamResponse.body) {
+      attempts.push({
+        attempt: attemptNumber,
+        model,
+        status: upstreamResponse.status,
+        latencyMs,
+        outcome: "retryable_error",
+        error: "OpenRouter returned an empty stream body",
+      });
+
+      if (hasMoreFallbacks) {
+        continue;
+      }
+
+      const telemetry = buildRoutingTelemetry(
+        requestId,
+        primaryModel,
+        model,
+        attempts,
+        Date.now() - requestStart,
+      );
+      logRoutingTelemetry(telemetry);
+      const errorHeaders = new Headers({ "X-EdgeGate-Request-Id": requestId });
+      applyTelemetryHeaders(errorHeaders, telemetry);
+      return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
+    }
+
+    attempts.push({
+      attempt: attemptNumber,
+      model,
+      status: upstreamResponse.status,
+      latencyMs,
+      outcome: "success",
+    });
+
+    const telemetry = buildRoutingTelemetry(
+      requestId,
+      primaryModel,
+      model,
+      attempts,
+      Date.now() - requestStart,
+    );
+    logRoutingTelemetry(telemetry);
+
+    if (isStreaming) {
+      return createSsePassthroughResponse(
+        upstreamResponse.body!,
+        upstreamResponse.status,
+        requestId,
+        telemetry,
+      );
+    }
+
     const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-    const headers = buildProxyHeaders(requestId, contentType);
+    const headers = buildProxyHeaders(requestId, contentType, telemetry);
     return new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
       headers,
     });
   }
 
-  if (isStreaming) {
-    if (!upstreamResponse.body) {
-      return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, {
-        "X-EdgeGate-Request-Id": requestId,
-      });
-    }
-    return createSsePassthroughResponse(upstreamResponse.body, upstreamResponse.status, requestId);
-  }
-
-  const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-  const headers = buildProxyHeaders(requestId, contentType);
-  return new Response(upstreamResponse.body, {
-    status: upstreamResponse.status,
-    headers,
+  return jsonError("upstream_error", "All upstream model attempts failed", 502, {
+    "X-EdgeGate-Request-Id": requestId,
   });
 }
