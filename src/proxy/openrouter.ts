@@ -2,9 +2,11 @@ import type {
   AttemptTelemetry,
   ChatCompletionRequest,
   ErrorPayload,
+  RateLimitResult,
   RoutingTelemetry,
   WorkerEnv,
 } from "../types";
+import { applyRateLimitHeaders, checkTenantRateLimit } from "../ratelimit/limiter";
 import {
   applyTelemetryHeaders,
   buildRoutingTelemetry,
@@ -146,6 +148,7 @@ function buildProxyHeaders(
   requestId: string,
   contentType: string,
   telemetry: RoutingTelemetry,
+  rateLimit: RateLimitResult | null,
 ): Headers {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -153,6 +156,24 @@ function buildProxyHeaders(
     "X-EdgeGate-Upstream": "openrouter",
   });
   applyTelemetryHeaders(headers, telemetry);
+  if (rateLimit) {
+    applyRateLimitHeaders(headers, rateLimit);
+  }
+  return headers;
+}
+
+function buildErrorHeaders(
+  requestId: string,
+  telemetry: RoutingTelemetry | null,
+  rateLimit: RateLimitResult | null,
+): Headers {
+  const headers = new Headers({ "X-EdgeGate-Request-Id": requestId });
+  if (telemetry) {
+    applyTelemetryHeaders(headers, telemetry);
+  }
+  if (rateLimit) {
+    applyRateLimitHeaders(headers, rateLimit);
+  }
   return headers;
 }
 
@@ -161,9 +182,15 @@ function createSsePassthroughResponse(
   status: number,
   requestId: string,
   telemetry: RoutingTelemetry,
+  rateLimit: RateLimitResult | null,
 ): Response {
   const stream = upstreamBody.pipeThrough(new TransformStream<Uint8Array, Uint8Array>());
-  const headers = buildProxyHeaders(requestId, "text/event-stream; charset=utf-8", telemetry);
+  const headers = buildProxyHeaders(
+    requestId,
+    "text/event-stream; charset=utf-8",
+    telemetry,
+    rateLimit,
+  );
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
   headers.set("X-Accel-Buffering", "no");
@@ -187,6 +214,19 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
   }
 
   const requestId = crypto.randomUUID();
+  const rateLimit = await checkTenantRateLimit(request, env, parsed.data);
+  if (rateLimit && !rateLimit.allowed) {
+    const rateLimitHeaders = buildErrorHeaders(requestId, null, rateLimit);
+    const limitKind =
+      rateLimit.reason === "tpm_exceeded" ? "tokens per minute (TPM)" : "requests per minute (RPM)";
+    return jsonError(
+      "rate_limit_exceeded",
+      `Rate limit exceeded for ${limitKind}. Retry after ${rateLimit.retryAfterSeconds}s`,
+      429,
+      rateLimitHeaders,
+    );
+  }
+
   const isStreaming = parsed.data.stream === true;
   const baseUrl = (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, "");
   const upstreamUrl = `${baseUrl}/chat/completions`;
@@ -250,8 +290,7 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         Date.now() - requestStart,
       );
       logRoutingTelemetry(telemetry);
-      const errorHeaders = new Headers({ "X-EdgeGate-Request-Id": requestId });
-      applyTelemetryHeaders(errorHeaders, telemetry);
+      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
       return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
     }
 
@@ -281,7 +320,7 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
       );
       logRoutingTelemetry(telemetry);
       const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-      const headers = buildProxyHeaders(requestId, contentType, telemetry);
+      const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit);
       return new Response(upstreamResponse.body, {
         status: upstreamResponse.status,
         headers,
@@ -310,8 +349,7 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         Date.now() - requestStart,
       );
       logRoutingTelemetry(telemetry);
-      const errorHeaders = new Headers({ "X-EdgeGate-Request-Id": requestId });
-      applyTelemetryHeaders(errorHeaders, telemetry);
+      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
       return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
     }
 
@@ -338,18 +376,22 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         upstreamResponse.status,
         requestId,
         telemetry,
+        rateLimit,
       );
     }
 
     const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-    const headers = buildProxyHeaders(requestId, contentType, telemetry);
+    const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit);
     return new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
       headers,
     });
   }
 
-  return jsonError("upstream_error", "All upstream model attempts failed", 502, {
-    "X-EdgeGate-Request-Id": requestId,
-  });
+  return jsonError(
+    "upstream_error",
+    "All upstream model attempts failed",
+    502,
+    buildErrorHeaders(requestId, null, rateLimit),
+  );
 }

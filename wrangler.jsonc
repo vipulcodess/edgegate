@@ -7,8 +7,24 @@
   "vars": {
     "ENVIRONMENT": "development",
     "SERVICE_NAME": "edgegate",
-    "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1"
+    "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
+    "RATE_LIMIT_RPM": "60",
+    "RATE_LIMIT_TPM": "100000"
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RATE_LIMITER",
+        "class_name": "RateLimiterDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RateLimiterDO"]
+    }
+  ],
   "observability": {
     "enabled": true,
     "logs": {

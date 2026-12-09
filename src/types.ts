@@ -1,6 +1,28 @@
-export interface WorkerEnv extends Env {
+export interface WorkerEnv extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM"> {
   OPENROUTER_API_KEY?: string;
   FALLBACK_MODELS?: string;
+  RATE_LIMIT_RPM?: string;
+  RATE_LIMIT_TPM?: string;
+}
+
+export interface RateLimitConsumeInput {
+  rpmLimit: number;
+  tpmLimit: number;
+  estimatedTokens: number;
+  nowMs?: number;
+}
+
+export interface RateLimitResult {
+  allowed: boolean;
+  limitRequests: number;
+  remainingRequests: number;
+  resetRequestsMs: number;
+  limitTokens: number;
+  remainingTokens: number;
+  resetTokensMs: number;
+  retryAfterSeconds: number;
+  nowMs: number;
+  reason?: "rpm_exceeded" | "tpm_exceeded";
 }
 
 export interface AttemptTelemetry {

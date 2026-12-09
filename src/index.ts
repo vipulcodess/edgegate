@@ -1,4 +1,5 @@
 import { handleChatCompletions, jsonError } from "./proxy/openrouter";
+import { RateLimiterDO } from "./ratelimit/rate-limiter-do";
 import type {
   ErrorPayload,
   HealthPayload,
@@ -6,6 +7,7 @@ import type {
   WorkerEnv,
 } from "./types";
 
+export { RateLimiterDO };
 export type { ErrorPayload, HealthPayload, ServiceInfoPayload, WorkerEnv };
 
 function handleGetRoot(env: WorkerEnv): Response {
