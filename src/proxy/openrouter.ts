@@ -1,12 +1,21 @@
 import type {
   AttemptTelemetry,
+  CacheStatus,
   ChatCompletionRequest,
   ErrorPayload,
   RateLimitResult,
   RoutingTelemetry,
   WorkerEnv,
 } from "../types";
-import { applyRateLimitHeaders, checkTenantRateLimit } from "../ratelimit/limiter";
+import {
+  applyCacheHeaders,
+  computePromptCacheKey,
+  getCachedChatResponse,
+  putCachedChatResponse,
+  resolveCacheTtlSeconds,
+  shouldBypassCache,
+} from "../cache/kv-cache";
+import { applyRateLimitHeaders, checkTenantRateLimit, resolveTenantId } from "../ratelimit/limiter";
 import {
   applyTelemetryHeaders,
   buildRoutingTelemetry,
@@ -144,11 +153,19 @@ function buildUpstreamHeaders(
   return headers;
 }
 
+interface CacheContext {
+  status: CacheStatus;
+  key?: string;
+  hash?: string;
+  ttlSeconds?: number;
+}
+
 function buildProxyHeaders(
   requestId: string,
   contentType: string,
   telemetry: RoutingTelemetry,
   rateLimit: RateLimitResult | null,
+  cache?: CacheContext,
 ): Headers {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -158,6 +175,9 @@ function buildProxyHeaders(
   applyTelemetryHeaders(headers, telemetry);
   if (rateLimit) {
     applyRateLimitHeaders(headers, rateLimit);
+  }
+  if (cache) {
+    applyCacheHeaders(headers, cache.status, cache.hash, cache.ttlSeconds);
   }
   return headers;
 }
@@ -183,6 +203,7 @@ function createSsePassthroughResponse(
   requestId: string,
   telemetry: RoutingTelemetry,
   rateLimit: RateLimitResult | null,
+  cache: CacheContext,
 ): Response {
   const stream = upstreamBody.pipeThrough(new TransformStream<Uint8Array, Uint8Array>());
   const headers = buildProxyHeaders(
@@ -190,6 +211,7 @@ function createSsePassthroughResponse(
     "text/event-stream; charset=utf-8",
     telemetry,
     rateLimit,
+    cache,
   );
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
@@ -228,6 +250,33 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
   }
 
   const isStreaming = parsed.data.stream === true;
+  const ttlSeconds = resolveCacheTtlSeconds(request, env);
+  const bypassCache = shouldBypassCache(request, parsed.data, env, ttlSeconds);
+  let cacheContext: CacheContext = { status: "BYPASS" };
+
+  if (!bypassCache && env.CACHE_KV) {
+    const tenantId = await resolveTenantId(request);
+    const { key, hash } = await computePromptCacheKey(parsed.data, tenantId);
+    const cached = await getCachedChatResponse(env.CACHE_KV, key);
+    if (cached) {
+      const hitHeaders = new Headers({
+        "Content-Type": cached.contentType,
+        "X-EdgeGate-Request-Id": requestId,
+        "X-EdgeGate-Upstream": "cache",
+        "X-EdgeGate-Model": cached.model,
+      });
+      if (rateLimit) {
+        applyRateLimitHeaders(hitHeaders, rateLimit);
+      }
+      applyCacheHeaders(hitHeaders, "HIT", hash, cached.ttlSeconds);
+      return new Response(cached.body, {
+        status: cached.status,
+        headers: hitHeaders,
+      });
+    }
+    cacheContext = { status: "MISS", key, hash, ttlSeconds };
+  }
+
   const baseUrl = (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, "");
   const upstreamUrl = `${baseUrl}/chat/completions`;
   const { fallback_models: requestFallbacks, ...forwardPayload } = parsed.data;
@@ -377,11 +426,29 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         requestId,
         telemetry,
         rateLimit,
+        cacheContext,
       );
     }
 
     const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-    const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit);
+    const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit, cacheContext);
+
+    if (!bypassCache && env.CACHE_KV && cacheContext.key) {
+      const responseBodyText = await upstreamResponse.text();
+      await putCachedChatResponse(env.CACHE_KV, cacheContext.key, {
+        body: responseBodyText,
+        status: upstreamResponse.status,
+        contentType,
+        model,
+        cachedAt: Date.now(),
+        ttlSeconds,
+      });
+      return new Response(responseBodyText, {
+        status: upstreamResponse.status,
+        headers,
+      });
+    }
+
     return new Response(upstreamResponse.body, {
       status: upstreamResponse.status,
       headers,

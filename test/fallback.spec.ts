@@ -60,6 +60,7 @@ describe("Automatic fallback routing & retry telemetry", () => {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer sk-or-client-key",
+        "Cache-Control": "no-cache",
       },
       body: JSON.stringify({
         model: "openai/gpt-4o-mini",
@@ -211,6 +212,7 @@ describe("Automatic fallback routing & retry telemetry", () => {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer sk-or-client-key",
+        "Cache-Control": "no-cache",
       },
       body: JSON.stringify({
         model: "openai/gpt-4o-mini",
@@ -245,6 +247,7 @@ describe("Automatic fallback routing & retry telemetry", () => {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer sk-or-client-key",
+        "Cache-Control": "no-cache",
       },
       body: JSON.stringify({
         model: "openai/gpt-4o-mini",
@@ -274,6 +277,7 @@ describe("Automatic fallback routing & retry telemetry", () => {
       headers: {
         "Content-Type": "application/json",
         Authorization: "Bearer sk-or-client-key",
+        "Cache-Control": "no-cache",
       },
       body: JSON.stringify({
         model: "openai/gpt-4o-mini",

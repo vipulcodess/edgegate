@@ -169,6 +169,7 @@ describe("HTTP /v1/chat/completions rate limiting & X-RateLimit-* headers", () =
       OPENROUTER_API_KEY: "sk-or-env-key",
       RATE_LIMIT_RPM: "2",
       RATE_LIMIT_TPM: "50000",
+      CACHE_TTL_SECONDS: "0",
     };
     const tenantId = uniqueTenant("http-rpm");
 

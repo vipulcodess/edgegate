@@ -1,8 +1,22 @@
-export interface WorkerEnv extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM"> {
+export interface WorkerEnv
+  extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM" | "CACHE_TTL_SECONDS" | "CACHE_KV"> {
   OPENROUTER_API_KEY?: string;
   FALLBACK_MODELS?: string;
   RATE_LIMIT_RPM?: string;
   RATE_LIMIT_TPM?: string;
+  CACHE_TTL_SECONDS?: string;
+  CACHE_KV?: KVNamespace;
+}
+
+export type CacheStatus = "HIT" | "MISS" | "BYPASS";
+
+export interface CachedChatResponse {
+  body: string;
+  status: number;
+  contentType: string;
+  model: string;
+  cachedAt: number;
+  ttlSeconds: number;
 }
 
 export interface RateLimitConsumeInput {

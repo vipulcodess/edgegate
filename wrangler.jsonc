@@ -9,8 +9,15 @@
     "SERVICE_NAME": "edgegate",
     "OPENROUTER_BASE_URL": "https://openrouter.ai/api/v1",
     "RATE_LIMIT_RPM": "60",
-    "RATE_LIMIT_TPM": "100000"
+    "RATE_LIMIT_TPM": "100000",
+    "CACHE_TTL_SECONDS": "3600"
   },
+  "kv_namespaces": [
+    {
+      "binding": "CACHE_KV",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
