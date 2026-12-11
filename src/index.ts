@@ -31,7 +31,7 @@ function handleGetHealth(env: WorkerEnv): Response {
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -51,7 +51,7 @@ export default {
             Allow: "POST",
           });
         }
-        return await handleChatCompletions(request, env);
+        return await handleChatCompletions(request, env, ctx);
       }
 
       return jsonError("not_found", `Route ${pathname} not found`, 404);

@@ -6,7 +6,7 @@
 - [x] **Day 37:** Add automatic fallback routing (e.g., primary model 429/5xx -> secondary OpenRouter model) with retry telemetry.
 - [x] **Day 38:** Build Durable Object token-bucket rate limiter (per-tenant RPM and TPM limits) returning standard `X-RateLimit-*` headers.
 - [x] **Day 39:** Implement KV/D1 request-response cache with normalized prompt hashing and configurable TTL.
-- [ ] **Day 40:** Add D1 request logging pipeline (tenant, model, cache hit/miss, latency, tokens, cost saved).
+- [x] **Day 40:** Add D1 request logging pipeline (tenant, model, cache hit/miss, latency, tokens, cost saved).
 
 ## Week 7: Guardrails, Billing & Analytics Dashboard
 - [ ] **Day 41:** Implement PII detection & redaction middleware (emails, phones, API keys, SSNs) before upstream forwarding.

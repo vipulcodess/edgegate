@@ -5,6 +5,7 @@ import type {
   ErrorPayload,
   RateLimitResult,
   RoutingTelemetry,
+  TokenUsage,
   WorkerEnv,
 } from "../types";
 import {
@@ -15,6 +16,12 @@ import {
   resolveCacheTtlSeconds,
   shouldBypassCache,
 } from "../cache/kv-cache";
+import {
+  createSseUsageTap,
+  estimateCostUsd,
+  extractUsageFromBody,
+  scheduleRequestLog,
+} from "../logging/d1-logger";
 import { applyRateLimitHeaders, checkTenantRateLimit, resolveTenantId } from "../ratelimit/limiter";
 import {
   applyTelemetryHeaders,
@@ -204,8 +211,12 @@ function createSsePassthroughResponse(
   telemetry: RoutingTelemetry,
   rateLimit: RateLimitResult | null,
   cache: CacheContext,
+  onUsage?: (usage: TokenUsage) => Promise<void>,
 ): Response {
-  const stream = upstreamBody.pipeThrough(new TransformStream<Uint8Array, Uint8Array>());
+  const tap = onUsage
+    ? createSseUsageTap(onUsage)
+    : new TransformStream<Uint8Array, Uint8Array>();
+  const stream = upstreamBody.pipeThrough(tap);
   const headers = buildProxyHeaders(
     requestId,
     "text/event-stream; charset=utf-8",
@@ -220,7 +231,11 @@ function createSsePassthroughResponse(
   return new Response(stream, { status, headers });
 }
 
-export async function handleChatCompletions(request: Request, env: WorkerEnv): Promise<Response> {
+export async function handleChatCompletions(
+  request: Request,
+  env: WorkerEnv,
+  ctx?: ExecutionContext,
+): Promise<Response> {
   const apiKey = resolveUpstreamApiKey(request, env);
   if (!apiKey) {
     return jsonError(
@@ -235,9 +250,37 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
     return parsed.response;
   }
 
+  const requestStart = Date.now();
   const requestId = crypto.randomUUID();
+  const tenantId = await resolveTenantId(request);
+  const primaryModel = parsed.data.model.trim();
+  const isStreaming = parsed.data.stream === true;
+
   const rateLimit = await checkTenantRateLimit(request, env, parsed.data);
   if (rateLimit && !rateLimit.allowed) {
+    await scheduleRequestLog(
+      env.DB,
+      {
+        id: requestId,
+        createdAt: requestStart,
+        tenantId,
+        primaryModel,
+        model: primaryModel,
+        cacheStatus: "BYPASS",
+        status: 429,
+        latencyMs: Date.now() - requestStart,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        costSavedUsd: 0,
+        fallbackUsed: false,
+        totalAttempts: 0,
+        isStreaming,
+        errorCode: "rate_limit_exceeded",
+      },
+      ctx,
+    );
     const rateLimitHeaders = buildErrorHeaders(requestId, null, rateLimit);
     const limitKind =
       rateLimit.reason === "tpm_exceeded" ? "tokens per minute (TPM)" : "requests per minute (RPM)";
@@ -249,13 +292,11 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
     );
   }
 
-  const isStreaming = parsed.data.stream === true;
   const ttlSeconds = resolveCacheTtlSeconds(request, env);
   const bypassCache = shouldBypassCache(request, parsed.data, env, ttlSeconds);
   let cacheContext: CacheContext = { status: "BYPASS" };
 
   if (!bypassCache && env.CACHE_KV) {
-    const tenantId = await resolveTenantId(request);
     const { key, hash } = await computePromptCacheKey(parsed.data, tenantId);
     const cached = await getCachedChatResponse(env.CACHE_KV, key);
     if (cached) {
@@ -269,6 +310,33 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         applyRateLimitHeaders(hitHeaders, rateLimit);
       }
       applyCacheHeaders(hitHeaders, "HIT", hash, cached.ttlSeconds);
+
+      const usage = extractUsageFromBody(cached.body);
+      const costSavedUsd = estimateCostUsd(cached.model, usage);
+      await scheduleRequestLog(
+        env.DB,
+        {
+          id: requestId,
+          createdAt: requestStart,
+          tenantId,
+          primaryModel,
+          model: cached.model,
+          cacheStatus: "HIT",
+          status: cached.status,
+          latencyMs: Date.now() - requestStart,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          totalTokens: usage.totalTokens,
+          costUsd: 0,
+          costSavedUsd,
+          fallbackUsed: false,
+          totalAttempts: 0,
+          isStreaming: false,
+          errorCode: null,
+        },
+        ctx,
+      );
+
       return new Response(cached.body, {
         status: cached.status,
         headers: hitHeaders,
@@ -280,7 +348,6 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
   const baseUrl = (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, "");
   const upstreamUrl = `${baseUrl}/chat/completions`;
   const { fallback_models: requestFallbacks, ...forwardPayload } = parsed.data;
-  const primaryModel = parsed.data.model.trim();
   const modelChain = resolveModelChain(
     primaryModel,
     requestFallbacks,
@@ -288,7 +355,6 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
     env.FALLBACK_MODELS,
   );
 
-  const requestStart = Date.now();
   const attempts: AttemptTelemetry[] = [];
 
   for (let index = 0; index < modelChain.length; index++) {
@@ -339,6 +405,29 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         Date.now() - requestStart,
       );
       logRoutingTelemetry(telemetry);
+      await scheduleRequestLog(
+        env.DB,
+        {
+          id: requestId,
+          createdAt: requestStart,
+          tenantId,
+          primaryModel,
+          model,
+          cacheStatus: cacheContext.status,
+          status: 502,
+          latencyMs: telemetry.totalLatencyMs,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          costSavedUsd: 0,
+          fallbackUsed: telemetry.fallbackUsed,
+          totalAttempts: telemetry.totalAttempts,
+          isStreaming,
+          errorCode: "upstream_error",
+        },
+        ctx,
+      );
       const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
       return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
     }
@@ -368,6 +457,29 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         Date.now() - requestStart,
       );
       logRoutingTelemetry(telemetry);
+      await scheduleRequestLog(
+        env.DB,
+        {
+          id: requestId,
+          createdAt: requestStart,
+          tenantId,
+          primaryModel,
+          model,
+          cacheStatus: cacheContext.status,
+          status: upstreamResponse.status,
+          latencyMs: telemetry.totalLatencyMs,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          costSavedUsd: 0,
+          fallbackUsed: telemetry.fallbackUsed,
+          totalAttempts: telemetry.totalAttempts,
+          isStreaming,
+          errorCode: `upstream_${upstreamResponse.status}`,
+        },
+        ctx,
+      );
       const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
       const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit);
       return new Response(upstreamResponse.body, {
@@ -398,6 +510,29 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         Date.now() - requestStart,
       );
       logRoutingTelemetry(telemetry);
+      await scheduleRequestLog(
+        env.DB,
+        {
+          id: requestId,
+          createdAt: requestStart,
+          tenantId,
+          primaryModel,
+          model,
+          cacheStatus: cacheContext.status,
+          status: 502,
+          latencyMs: telemetry.totalLatencyMs,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          costSavedUsd: 0,
+          fallbackUsed: telemetry.fallbackUsed,
+          totalAttempts: telemetry.totalAttempts,
+          isStreaming: true,
+          errorCode: "empty_stream_body",
+        },
+        ctx,
+      );
       const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
       return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
     }
@@ -420,6 +555,34 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
     logRoutingTelemetry(telemetry);
 
     if (isStreaming) {
+      const onStreamComplete = env.DB
+        ? async (usage: TokenUsage): Promise<void> => {
+            await scheduleRequestLog(
+              env.DB,
+              {
+                id: requestId,
+                createdAt: requestStart,
+                tenantId,
+                primaryModel,
+                model,
+                cacheStatus: cacheContext.status,
+                status: upstreamResponse.status,
+                latencyMs: Date.now() - requestStart,
+                promptTokens: usage.promptTokens,
+                completionTokens: usage.completionTokens,
+                totalTokens: usage.totalTokens,
+                costUsd: estimateCostUsd(model, usage),
+                costSavedUsd: 0,
+                fallbackUsed: telemetry.fallbackUsed,
+                totalAttempts: telemetry.totalAttempts,
+                isStreaming: true,
+                errorCode: null,
+              },
+              ctx,
+            );
+          }
+        : undefined;
+
       return createSsePassthroughResponse(
         upstreamResponse.body!,
         upstreamResponse.status,
@@ -427,14 +590,15 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         telemetry,
         rateLimit,
         cacheContext,
+        onStreamComplete,
       );
     }
 
     const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
     const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit, cacheContext);
+    const responseBodyText = await upstreamResponse.text();
 
     if (!bypassCache && env.CACHE_KV && cacheContext.key) {
-      const responseBodyText = await upstreamResponse.text();
       await putCachedChatResponse(env.CACHE_KV, cacheContext.key, {
         body: responseBodyText,
         status: upstreamResponse.status,
@@ -443,13 +607,34 @@ export async function handleChatCompletions(request: Request, env: WorkerEnv): P
         cachedAt: Date.now(),
         ttlSeconds,
       });
-      return new Response(responseBodyText, {
-        status: upstreamResponse.status,
-        headers,
-      });
     }
 
-    return new Response(upstreamResponse.body, {
+    const usage = extractUsageFromBody(responseBodyText);
+    await scheduleRequestLog(
+      env.DB,
+      {
+        id: requestId,
+        createdAt: requestStart,
+        tenantId,
+        primaryModel,
+        model,
+        cacheStatus: cacheContext.status,
+        status: upstreamResponse.status,
+        latencyMs: Date.now() - requestStart,
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        totalTokens: usage.totalTokens,
+        costUsd: estimateCostUsd(model, usage),
+        costSavedUsd: 0,
+        fallbackUsed: telemetry.fallbackUsed,
+        totalAttempts: telemetry.totalAttempts,
+        isStreaming: false,
+        errorCode: null,
+      },
+      ctx,
+    );
+
+    return new Response(responseBodyText, {
       status: upstreamResponse.status,
       headers,
     });

@@ -1,11 +1,59 @@
 export interface WorkerEnv
-  extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM" | "CACHE_TTL_SECONDS" | "CACHE_KV"> {
+  extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM" | "CACHE_TTL_SECONDS" | "CACHE_KV" | "DB"> {
   OPENROUTER_API_KEY?: string;
   FALLBACK_MODELS?: string;
   RATE_LIMIT_RPM?: string;
   RATE_LIMIT_TPM?: string;
   CACHE_TTL_SECONDS?: string;
   CACHE_KV?: KVNamespace;
+  DB?: D1Database;
+}
+
+export interface TokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  reportedCostUsd?: number;
+}
+
+export interface RequestLogEntry {
+  id: string;
+  createdAt: number;
+  tenantId: string;
+  primaryModel: string;
+  model: string;
+  cacheStatus: CacheStatus;
+  status: number;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  costSavedUsd: number;
+  fallbackUsed: boolean;
+  totalAttempts: number;
+  isStreaming: boolean;
+  errorCode?: string | null;
+}
+
+export interface RequestLogRow {
+  id: string;
+  created_at: number;
+  tenant_id: string;
+  primary_model: string;
+  model: string;
+  cache_status: CacheStatus;
+  status: number;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  cost_saved_usd: number;
+  fallback_used: number;
+  total_attempts: number;
+  is_streaming: number;
+  error_code: string | null;
 }
 
 export type CacheStatus = "HIT" | "MISS" | "BYPASS";
