@@ -3,11 +3,18 @@ import type {
   CacheStatus,
   ChatCompletionRequest,
   ErrorPayload,
+  PiiRedactionSummary,
   RateLimitResult,
   RoutingTelemetry,
   TokenUsage,
   WorkerEnv,
 } from "../types";
+import {
+  applyPiiHeaders,
+  createNoopPiiSummary,
+  isPiiRedactionEnabled,
+  redactChatCompletionRequest,
+} from "../guardrails/pii";
 import {
   applyCacheHeaders,
   computePromptCacheKey,
@@ -173,6 +180,7 @@ function buildProxyHeaders(
   telemetry: RoutingTelemetry,
   rateLimit: RateLimitResult | null,
   cache?: CacheContext,
+  piiSummary?: PiiRedactionSummary,
 ): Headers {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -186,6 +194,9 @@ function buildProxyHeaders(
   if (cache) {
     applyCacheHeaders(headers, cache.status, cache.hash, cache.ttlSeconds);
   }
+  if (piiSummary) {
+    applyPiiHeaders(headers, piiSummary);
+  }
   return headers;
 }
 
@@ -193,6 +204,7 @@ function buildErrorHeaders(
   requestId: string,
   telemetry: RoutingTelemetry | null,
   rateLimit: RateLimitResult | null,
+  piiSummary?: PiiRedactionSummary | null,
 ): Headers {
   const headers = new Headers({ "X-EdgeGate-Request-Id": requestId });
   if (telemetry) {
@@ -200,6 +212,9 @@ function buildErrorHeaders(
   }
   if (rateLimit) {
     applyRateLimitHeaders(headers, rateLimit);
+  }
+  if (piiSummary) {
+    applyPiiHeaders(headers, piiSummary);
   }
   return headers;
 }
@@ -212,6 +227,7 @@ function createSsePassthroughResponse(
   rateLimit: RateLimitResult | null,
   cache: CacheContext,
   onUsage?: (usage: TokenUsage) => Promise<void>,
+  piiSummary?: PiiRedactionSummary,
 ): Response {
   const tap = onUsage
     ? createSseUsageTap(onUsage)
@@ -223,6 +239,7 @@ function createSsePassthroughResponse(
     telemetry,
     rateLimit,
     cache,
+    piiSummary,
   );
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
@@ -292,12 +309,18 @@ export async function handleChatCompletions(
     );
   }
 
+  const piiResult = isPiiRedactionEnabled(request, env)
+    ? redactChatCompletionRequest(parsed.data)
+    : { payload: parsed.data, summary: createNoopPiiSummary() };
+  const sanitizedRequest = piiResult.payload;
+  const piiSummary = piiResult.summary;
+
   const ttlSeconds = resolveCacheTtlSeconds(request, env);
-  const bypassCache = shouldBypassCache(request, parsed.data, env, ttlSeconds);
+  const bypassCache = shouldBypassCache(request, sanitizedRequest, env, ttlSeconds);
   let cacheContext: CacheContext = { status: "BYPASS" };
 
   if (!bypassCache && env.CACHE_KV) {
-    const { key, hash } = await computePromptCacheKey(parsed.data, tenantId);
+    const { key, hash } = await computePromptCacheKey(sanitizedRequest, tenantId);
     const cached = await getCachedChatResponse(env.CACHE_KV, key);
     if (cached) {
       const hitHeaders = new Headers({
@@ -310,6 +333,7 @@ export async function handleChatCompletions(
         applyRateLimitHeaders(hitHeaders, rateLimit);
       }
       applyCacheHeaders(hitHeaders, "HIT", hash, cached.ttlSeconds);
+      applyPiiHeaders(hitHeaders, piiSummary);
 
       const usage = extractUsageFromBody(cached.body);
       const costSavedUsd = estimateCostUsd(cached.model, usage);
@@ -347,7 +371,7 @@ export async function handleChatCompletions(
 
   const baseUrl = (env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL).replace(/\/+$/, "");
   const upstreamUrl = `${baseUrl}/chat/completions`;
-  const { fallback_models: requestFallbacks, ...forwardPayload } = parsed.data;
+  const { fallback_models: requestFallbacks, ...forwardPayload } = sanitizedRequest;
   const modelChain = resolveModelChain(
     primaryModel,
     requestFallbacks,
@@ -428,7 +452,7 @@ export async function handleChatCompletions(
         },
         ctx,
       );
-      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
+      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit, piiSummary);
       return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
     }
 
@@ -481,7 +505,14 @@ export async function handleChatCompletions(
         ctx,
       );
       const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-      const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit);
+      const headers = buildProxyHeaders(
+        requestId,
+        contentType,
+        telemetry,
+        rateLimit,
+        undefined,
+        piiSummary,
+      );
       return new Response(upstreamResponse.body, {
         status: upstreamResponse.status,
         headers,
@@ -533,7 +564,7 @@ export async function handleChatCompletions(
         },
         ctx,
       );
-      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit);
+      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit, piiSummary);
       return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
     }
 
@@ -591,11 +622,19 @@ export async function handleChatCompletions(
         rateLimit,
         cacheContext,
         onStreamComplete,
+        piiSummary,
       );
     }
 
     const contentType = upstreamResponse.headers.get("Content-Type") || "application/json";
-    const headers = buildProxyHeaders(requestId, contentType, telemetry, rateLimit, cacheContext);
+    const headers = buildProxyHeaders(
+      requestId,
+      contentType,
+      telemetry,
+      rateLimit,
+      cacheContext,
+      piiSummary,
+    );
     const responseBodyText = await upstreamResponse.text();
 
     if (!bypassCache && env.CACHE_KV && cacheContext.key) {
@@ -644,6 +683,6 @@ export async function handleChatCompletions(
     "upstream_error",
     "All upstream model attempts failed",
     502,
-    buildErrorHeaders(requestId, null, rateLimit),
+    buildErrorHeaders(requestId, null, rateLimit, piiSummary),
   );
 }

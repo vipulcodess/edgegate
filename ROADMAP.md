@@ -9,7 +9,7 @@
 - [x] **Day 40:** Add D1 request logging pipeline (tenant, model, cache hit/miss, latency, tokens, cost saved).
 
 ## Week 7: Guardrails, Billing & Analytics Dashboard
-- [ ] **Day 41:** Implement PII detection & redaction middleware (emails, phones, API keys, SSNs) before upstream forwarding.
+- [x] **Day 41:** Implement PII detection & redaction middleware (emails, phones, API keys, SSNs) before upstream forwarding.
 - [ ] **Day 42:** Implement prompt-injection / jailbreak heuristic & classifier guardrail with configurable block/warn modes.
 - [ ] **Day 43:** Integrate Clerk Auth + Orgs + API key issuance & plan-tier quota enforcement.
 - [ ] **Day 44:** Scaffold Next.js analytics dashboard showing request logs, cache hit-rate, USD saved, and p50/p95 latency.

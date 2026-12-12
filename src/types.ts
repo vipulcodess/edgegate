@@ -1,12 +1,25 @@
 export interface WorkerEnv
-  extends Omit<Env, "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM" | "CACHE_TTL_SECONDS" | "CACHE_KV" | "DB"> {
+  extends Omit<
+    Env,
+    "RATE_LIMIT_RPM" | "RATE_LIMIT_TPM" | "CACHE_TTL_SECONDS" | "CACHE_KV" | "DB"
+  > {
   OPENROUTER_API_KEY?: string;
   FALLBACK_MODELS?: string;
   RATE_LIMIT_RPM?: string;
   RATE_LIMIT_TPM?: string;
   CACHE_TTL_SECONDS?: string;
+  PII_REDACTION_ENABLED?: string;
   CACHE_KV?: KVNamespace;
   DB?: D1Database;
+}
+
+export type PiiType = "email" | "phone" | "api_key" | "ssn";
+
+export interface PiiRedactionSummary {
+  redacted: boolean;
+  totalRedactions: number;
+  counts: Record<PiiType, number>;
+  detectedTypes: PiiType[];
 }
 
 export interface TokenUsage {
