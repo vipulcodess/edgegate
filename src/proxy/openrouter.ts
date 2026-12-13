@@ -4,6 +4,7 @@ import type {
   ChatCompletionRequest,
   ErrorPayload,
   PiiRedactionSummary,
+  PromptInjectionSummary,
   RateLimitResult,
   RoutingTelemetry,
   TokenUsage,
@@ -15,6 +16,10 @@ import {
   isPiiRedactionEnabled,
   redactChatCompletionRequest,
 } from "../guardrails/pii";
+import {
+  applyPromptInjectionHeaders,
+  evaluatePromptInjection,
+} from "../guardrails/prompt-injection";
 import {
   applyCacheHeaders,
   computePromptCacheKey,
@@ -181,6 +186,7 @@ function buildProxyHeaders(
   rateLimit: RateLimitResult | null,
   cache?: CacheContext,
   piiSummary?: PiiRedactionSummary,
+  injectionSummary?: PromptInjectionSummary,
 ): Headers {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -197,6 +203,9 @@ function buildProxyHeaders(
   if (piiSummary) {
     applyPiiHeaders(headers, piiSummary);
   }
+  if (injectionSummary) {
+    applyPromptInjectionHeaders(headers, injectionSummary);
+  }
   return headers;
 }
 
@@ -205,6 +214,7 @@ function buildErrorHeaders(
   telemetry: RoutingTelemetry | null,
   rateLimit: RateLimitResult | null,
   piiSummary?: PiiRedactionSummary | null,
+  injectionSummary?: PromptInjectionSummary | null,
 ): Headers {
   const headers = new Headers({ "X-EdgeGate-Request-Id": requestId });
   if (telemetry) {
@@ -215,6 +225,9 @@ function buildErrorHeaders(
   }
   if (piiSummary) {
     applyPiiHeaders(headers, piiSummary);
+  }
+  if (injectionSummary) {
+    applyPromptInjectionHeaders(headers, injectionSummary);
   }
   return headers;
 }
@@ -228,6 +241,7 @@ function createSsePassthroughResponse(
   cache: CacheContext,
   onUsage?: (usage: TokenUsage) => Promise<void>,
   piiSummary?: PiiRedactionSummary,
+  injectionSummary?: PromptInjectionSummary,
 ): Response {
   const tap = onUsage
     ? createSseUsageTap(onUsage)
@@ -240,6 +254,7 @@ function createSsePassthroughResponse(
     rateLimit,
     cache,
     piiSummary,
+    injectionSummary,
   );
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
@@ -315,6 +330,69 @@ export async function handleChatCompletions(
   const sanitizedRequest = piiResult.payload;
   const piiSummary = piiResult.summary;
 
+  const injectionSummary = await evaluatePromptInjection(request, sanitizedRequest, env, apiKey);
+  if (injectionSummary.action === "blocked") {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "prompt_injection_blocked",
+        requestId,
+        tenantId,
+        score: injectionSummary.score,
+        categories: injectionSummary.categories,
+      }),
+    );
+    await scheduleRequestLog(
+      env.DB,
+      {
+        id: requestId,
+        createdAt: requestStart,
+        tenantId,
+        primaryModel,
+        model: primaryModel,
+        cacheStatus: "BYPASS",
+        status: 403,
+        latencyMs: Date.now() - requestStart,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        costSavedUsd: 0,
+        fallbackUsed: false,
+        totalAttempts: 0,
+        isStreaming,
+        errorCode: "prompt_injection_detected",
+      },
+      ctx,
+    );
+    const blockedHeaders = buildErrorHeaders(
+      requestId,
+      null,
+      rateLimit,
+      piiSummary,
+      injectionSummary,
+    );
+    return jsonError(
+      "prompt_injection_detected",
+      `Request blocked by prompt-injection guardrail (score=${injectionSummary.score.toFixed(2)}, categories=${injectionSummary.categories.join(",") || "classifier"})`,
+      403,
+      blockedHeaders,
+    );
+  }
+
+  if (injectionSummary.action === "warned") {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "prompt_injection_warned",
+        requestId,
+        tenantId,
+        score: injectionSummary.score,
+        categories: injectionSummary.categories,
+      }),
+    );
+  }
+
   const ttlSeconds = resolveCacheTtlSeconds(request, env);
   const bypassCache = shouldBypassCache(request, sanitizedRequest, env, ttlSeconds);
   let cacheContext: CacheContext = { status: "BYPASS" };
@@ -334,6 +412,7 @@ export async function handleChatCompletions(
       }
       applyCacheHeaders(hitHeaders, "HIT", hash, cached.ttlSeconds);
       applyPiiHeaders(hitHeaders, piiSummary);
+      applyPromptInjectionHeaders(hitHeaders, injectionSummary);
 
       const usage = extractUsageFromBody(cached.body);
       const costSavedUsd = estimateCostUsd(cached.model, usage);
@@ -452,7 +531,13 @@ export async function handleChatCompletions(
         },
         ctx,
       );
-      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit, piiSummary);
+      const errorHeaders = buildErrorHeaders(
+        requestId,
+        telemetry,
+        rateLimit,
+        piiSummary,
+        injectionSummary,
+      );
       return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
     }
 
@@ -512,6 +597,7 @@ export async function handleChatCompletions(
         rateLimit,
         undefined,
         piiSummary,
+        injectionSummary,
       );
       return new Response(upstreamResponse.body, {
         status: upstreamResponse.status,
@@ -564,7 +650,13 @@ export async function handleChatCompletions(
         },
         ctx,
       );
-      const errorHeaders = buildErrorHeaders(requestId, telemetry, rateLimit, piiSummary);
+      const errorHeaders = buildErrorHeaders(
+        requestId,
+        telemetry,
+        rateLimit,
+        piiSummary,
+        injectionSummary,
+      );
       return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
     }
 
@@ -623,6 +715,7 @@ export async function handleChatCompletions(
         cacheContext,
         onStreamComplete,
         piiSummary,
+        injectionSummary,
       );
     }
 
@@ -634,6 +727,7 @@ export async function handleChatCompletions(
       rateLimit,
       cacheContext,
       piiSummary,
+      injectionSummary,
     );
     const responseBodyText = await upstreamResponse.text();
 
@@ -683,6 +777,6 @@ export async function handleChatCompletions(
     "upstream_error",
     "All upstream model attempts failed",
     502,
-    buildErrorHeaders(requestId, null, rateLimit, piiSummary),
+    buildErrorHeaders(requestId, null, rateLimit, piiSummary, injectionSummary),
   );
 }

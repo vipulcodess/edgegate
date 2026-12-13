@@ -9,8 +9,42 @@ export interface WorkerEnv
   RATE_LIMIT_TPM?: string;
   CACHE_TTL_SECONDS?: string;
   PII_REDACTION_ENABLED?: string;
+  PROMPT_INJECTION_MODE?: string;
+  PROMPT_INJECTION_THRESHOLD?: string;
+  PROMPT_INJECTION_CLASSIFIER_MODEL?: string;
   CACHE_KV?: KVNamespace;
   DB?: D1Database;
+}
+
+export type PromptInjectionMode = "block" | "warn" | "off";
+
+export type PromptInjectionAction = "allowed" | "warned" | "blocked";
+
+export type PromptInjectionCategory =
+  | "instruction_override"
+  | "system_prompt_leak"
+  | "jailbreak_persona"
+  | "role_hijack"
+  | "obfuscation_evasion";
+
+export interface PromptInjectionMatch {
+  category: PromptInjectionCategory;
+  rule: string;
+  weight: number;
+  messageIndex: number;
+}
+
+export interface PromptInjectionSummary {
+  mode: PromptInjectionMode;
+  action: PromptInjectionAction;
+  detected: boolean;
+  score: number;
+  threshold: number;
+  heuristicScore: number;
+  classifierScore: number;
+  classifierSource: "local" | "llm" | "hybrid";
+  categories: PromptInjectionCategory[];
+  matches: PromptInjectionMatch[];
 }
 
 export type PiiType = "email" | "phone" | "api_key" | "ssn";
