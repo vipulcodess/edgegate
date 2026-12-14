@@ -108,13 +108,22 @@ export async function checkTenantRateLimit(
   request: Request,
   env: WorkerEnv,
   payload: ChatCompletionRequest,
+  options?: {
+    tenantId?: string;
+    rpmLimit?: number;
+    tpmLimit?: number;
+  },
 ): Promise<RateLimitResult | null> {
   if (!env.RATE_LIMITER) {
     return null;
   }
 
-  const tenantId = await resolveTenantId(request);
-  const { rpmLimit, tpmLimit } = resolveRateLimits(env);
+  const tenantId = options?.tenantId ?? (await resolveTenantId(request));
+  const defaultLimits = resolveRateLimits(env);
+  const rpmLimit =
+    options?.rpmLimit && options.rpmLimit > 0 ? options.rpmLimit : defaultLimits.rpmLimit;
+  const tpmLimit =
+    options?.tpmLimit && options.tpmLimit > 0 ? options.tpmLimit : defaultLimits.tpmLimit;
   const estimatedTokens = estimateRequestTokens(payload);
 
   const stub = env.RATE_LIMITER.getByName(tenantId);

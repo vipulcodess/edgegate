@@ -1,3 +1,4 @@
+import { handleAuthRoutes } from "./auth/middleware";
 import { handleChatCompletions, jsonError } from "./proxy/openrouter";
 import { RateLimiterDO } from "./ratelimit/rate-limiter-do";
 import type {
@@ -43,6 +44,11 @@ export default {
           });
         }
         return pathname === "/health" ? handleGetHealth(env) : handleGetRoot(env);
+      }
+
+      const authResponse = await handleAuthRoutes(request, env, pathname);
+      if (authResponse) {
+        return authResponse;
       }
 
       if (pathname === "/v1/chat/completions") {

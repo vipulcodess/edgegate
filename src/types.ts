@@ -12,8 +12,85 @@ export interface WorkerEnv
   PROMPT_INJECTION_MODE?: string;
   PROMPT_INJECTION_THRESHOLD?: string;
   PROMPT_INJECTION_CLASSIFIER_MODEL?: string;
+  CLERK_JWT_KEY?: string;
+  CLERK_JWKS_URL?: string;
+  CLERK_ISSUER?: string;
+  CLERK_AUTHORIZED_PARTIES?: string;
+  CLERK_SECRET_KEY?: string;
+  EDGEGATE_REQUIRE_AUTH?: string;
+  DEFAULT_PLAN_TIER?: string;
   CACHE_KV?: KVNamespace;
   DB?: D1Database;
+}
+
+export type PlanTier = "free" | "pro" | "enterprise";
+
+export interface PlanQuotas {
+  tier: PlanTier;
+  rpmLimit: number;
+  tpmLimit: number;
+  monthlyRequestQuota: number;
+  monthlyTokenQuota: number;
+  maxApiKeys: number;
+}
+
+export interface ClerkAuthContext {
+  userId: string;
+  orgId: string | null;
+  orgRole: string | null;
+  orgSlug: string | null;
+  planTier: PlanTier | null;
+  sessionId: string | null;
+}
+
+export interface TenantRecord {
+  id: string;
+  clerkOrgId: string | null;
+  clerkUserId: string | null;
+  name: string | null;
+  planTier: PlanTier;
+  rpmLimit: number | null;
+  tpmLimit: number | null;
+  monthlyRequestQuota: number | null;
+  monthlyTokenQuota: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ApiKeySummary {
+  id: string;
+  tenantId: string;
+  clerkOrgId: string | null;
+  createdByUserId: string;
+  name: string;
+  keyPrefix: string;
+  planTier: PlanTier | null;
+  scopes: string[];
+  lastUsedAt: number | null;
+  expiresAt: number | null;
+  revokedAt: number | null;
+  createdAt: number;
+}
+
+export interface QuotaUsageSummary {
+  monthStartMs: number;
+  requestsUsed: number;
+  tokensUsed: number;
+  requestsLimit: number;
+  tokensLimit: number;
+  requestsRemaining: number;
+  tokensRemaining: number;
+}
+
+export interface ResolvedAuthContext {
+  mode: "api_key" | "clerk_jwt" | "legacy";
+  tenantId: string;
+  planTier: PlanTier;
+  quotas: PlanQuotas;
+  clerkUserId: string | null;
+  clerkOrgId: string | null;
+  orgRole: string | null;
+  apiKeyId: string | null;
 }
 
 export type PromptInjectionMode = "block" | "warn" | "off";

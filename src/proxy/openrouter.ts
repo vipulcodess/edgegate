@@ -5,11 +5,18 @@ import type {
   ErrorPayload,
   PiiRedactionSummary,
   PromptInjectionSummary,
+  QuotaUsageSummary,
   RateLimitResult,
+  ResolvedAuthContext,
   RoutingTelemetry,
   TokenUsage,
   WorkerEnv,
 } from "../types";
+import {
+  applyQuotaHeaders,
+  authenticateProxyRequest,
+  checkPlanQuota,
+} from "../auth/middleware";
 import {
   applyPiiHeaders,
   createNoopPiiSummary,
@@ -34,7 +41,7 @@ import {
   extractUsageFromBody,
   scheduleRequestLog,
 } from "../logging/d1-logger";
-import { applyRateLimitHeaders, checkTenantRateLimit, resolveTenantId } from "../ratelimit/limiter";
+import { applyRateLimitHeaders, checkTenantRateLimit } from "../ratelimit/limiter";
 import {
   applyTelemetryHeaders,
   buildRoutingTelemetry,
@@ -57,22 +64,6 @@ export function jsonError(
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function resolveUpstreamApiKey(request: Request, env: WorkerEnv): string | null {
-  const envKey = env.OPENROUTER_API_KEY?.trim();
-  if (envKey) {
-    return envKey;
-  }
-
-  const authHeader = request.headers.get("Authorization");
-  if (!authHeader) {
-    return null;
-  }
-
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  const token = match?.[1]?.trim();
-  return token && token.length > 0 ? token : null;
 }
 
 async function parseAndValidateChatRequest(
@@ -187,6 +178,8 @@ function buildProxyHeaders(
   cache?: CacheContext,
   piiSummary?: PiiRedactionSummary,
   injectionSummary?: PromptInjectionSummary,
+  auth?: ResolvedAuthContext,
+  quotaUsage?: QuotaUsageSummary | null,
 ): Headers {
   const headers = new Headers({
     "Content-Type": contentType,
@@ -206,6 +199,9 @@ function buildProxyHeaders(
   if (injectionSummary) {
     applyPromptInjectionHeaders(headers, injectionSummary);
   }
+  if (auth) {
+    applyQuotaHeaders(headers, auth, quotaUsage);
+  }
   return headers;
 }
 
@@ -215,6 +211,8 @@ function buildErrorHeaders(
   rateLimit: RateLimitResult | null,
   piiSummary?: PiiRedactionSummary | null,
   injectionSummary?: PromptInjectionSummary | null,
+  auth?: ResolvedAuthContext | null,
+  quotaUsage?: QuotaUsageSummary | null,
 ): Headers {
   const headers = new Headers({ "X-EdgeGate-Request-Id": requestId });
   if (telemetry) {
@@ -229,6 +227,9 @@ function buildErrorHeaders(
   if (injectionSummary) {
     applyPromptInjectionHeaders(headers, injectionSummary);
   }
+  if (auth) {
+    applyQuotaHeaders(headers, auth, quotaUsage);
+  }
   return headers;
 }
 
@@ -242,6 +243,8 @@ function createSsePassthroughResponse(
   onUsage?: (usage: TokenUsage) => Promise<void>,
   piiSummary?: PiiRedactionSummary,
   injectionSummary?: PromptInjectionSummary,
+  auth?: ResolvedAuthContext,
+  quotaUsage?: QuotaUsageSummary | null,
 ): Response {
   const tap = onUsage
     ? createSseUsageTap(onUsage)
@@ -255,6 +258,8 @@ function createSsePassthroughResponse(
     cache,
     piiSummary,
     injectionSummary,
+    auth,
+    quotaUsage,
   );
   headers.set("Cache-Control", "no-cache, no-transform");
   headers.set("Connection", "keep-alive");
@@ -268,13 +273,9 @@ export async function handleChatCompletions(
   env: WorkerEnv,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  const apiKey = resolveUpstreamApiKey(request, env);
-  if (!apiKey) {
-    return jsonError(
-      "unauthorized",
-      "Missing OpenRouter API key: provide Authorization Bearer token or configure OPENROUTER_API_KEY",
-      401,
-    );
+  const authResult = await authenticateProxyRequest(request, env, ctx);
+  if (!authResult.ok) {
+    return authResult.response;
   }
 
   const parsed = await parseAndValidateChatRequest(request);
@@ -284,11 +285,62 @@ export async function handleChatCompletions(
 
   const requestStart = Date.now();
   const requestId = crypto.randomUUID();
-  const tenantId = await resolveTenantId(request);
+  const { auth, upstreamApiKey: apiKey } = authResult;
+  const tenantId = auth.tenantId;
   const primaryModel = parsed.data.model.trim();
   const isStreaming = parsed.data.stream === true;
 
-  const rateLimit = await checkTenantRateLimit(request, env, parsed.data);
+  const quotaCheck = await checkPlanQuota(env.DB, auth);
+  if (!quotaCheck.allowed) {
+    await scheduleRequestLog(
+      env.DB,
+      {
+        id: requestId,
+        createdAt: requestStart,
+        tenantId,
+        primaryModel,
+        model: primaryModel,
+        cacheStatus: "BYPASS",
+        status: 429,
+        latencyMs: Date.now() - requestStart,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        costUsd: 0,
+        costSavedUsd: 0,
+        fallbackUsed: false,
+        totalAttempts: 0,
+        isStreaming,
+        errorCode: "quota_exceeded",
+      },
+      ctx,
+    );
+    const quotaHeaders = buildErrorHeaders(
+      requestId,
+      null,
+      null,
+      null,
+      null,
+      auth,
+      quotaCheck.usage,
+    );
+    const reasonText =
+      quotaCheck.reason === "monthly_tokens_exceeded"
+        ? "monthly token quota"
+        : "monthly request quota";
+    return jsonError(
+      "quota_exceeded",
+      `Plan '${auth.planTier}' ${reasonText} exceeded`,
+      429,
+      quotaHeaders,
+    );
+  }
+
+  const rateLimit = await checkTenantRateLimit(request, env, parsed.data, {
+    tenantId,
+    rpmLimit: auth.quotas.rpmLimit,
+    tpmLimit: auth.quotas.tpmLimit,
+  });
   if (rateLimit && !rateLimit.allowed) {
     await scheduleRequestLog(
       env.DB,
@@ -413,6 +465,7 @@ export async function handleChatCompletions(
       applyCacheHeaders(hitHeaders, "HIT", hash, cached.ttlSeconds);
       applyPiiHeaders(hitHeaders, piiSummary);
       applyPromptInjectionHeaders(hitHeaders, injectionSummary);
+      applyQuotaHeaders(hitHeaders, auth, quotaCheck.usage);
 
       const usage = extractUsageFromBody(cached.body);
       const costSavedUsd = estimateCostUsd(cached.model, usage);
@@ -537,6 +590,8 @@ export async function handleChatCompletions(
         rateLimit,
         piiSummary,
         injectionSummary,
+        auth,
+        quotaCheck.usage,
       );
       return jsonError("upstream_error", "Failed to reach OpenRouter upstream", 502, errorHeaders);
     }
@@ -598,6 +653,8 @@ export async function handleChatCompletions(
         undefined,
         piiSummary,
         injectionSummary,
+        auth,
+        quotaCheck.usage,
       );
       return new Response(upstreamResponse.body, {
         status: upstreamResponse.status,
@@ -656,6 +713,8 @@ export async function handleChatCompletions(
         rateLimit,
         piiSummary,
         injectionSummary,
+        auth,
+        quotaCheck.usage,
       );
       return jsonError("upstream_error", "OpenRouter returned an empty stream body", 502, errorHeaders);
     }
@@ -716,6 +775,8 @@ export async function handleChatCompletions(
         onStreamComplete,
         piiSummary,
         injectionSummary,
+        auth,
+        quotaCheck.usage,
       );
     }
 
@@ -728,6 +789,8 @@ export async function handleChatCompletions(
       cacheContext,
       piiSummary,
       injectionSummary,
+      auth,
+      quotaCheck.usage,
     );
     const responseBodyText = await upstreamResponse.text();
 
