@@ -1,3 +1,4 @@
+import { handleAnalyticsRoutes } from "./analytics/routes";
 import { handleAuthRoutes } from "./auth/middleware";
 import { handleChatCompletions, jsonError } from "./proxy/openrouter";
 import { RateLimiterDO } from "./ratelimit/rate-limiter-do";
@@ -49,6 +50,11 @@ export default {
       const authResponse = await handleAuthRoutes(request, env, pathname);
       if (authResponse) {
         return authResponse;
+      }
+
+      const analyticsResponse = await handleAnalyticsRoutes(request, env, pathname, ctx);
+      if (analyticsResponse) {
+        return analyticsResponse;
       }
 
       if (pathname === "/v1/chat/completions") {
