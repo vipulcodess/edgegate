@@ -208,9 +208,13 @@ function redactMessage(message: ChatMessage, totalCounts: Record<PiiType, number
 
 /**
  * Determines whether PII redaction is enabled for the current request.
- * Header `X-EdgeGate-PII-Redaction` overrides `env.PII_REDACTION_ENABLED`; enabled by default.
+ * Header `X-EdgeGate-PII-Redaction` overrides `policyOverride` and `env.PII_REDACTION_ENABLED`; enabled by default.
  */
-export function isPiiRedactionEnabled(request: Request, env: WorkerEnv): boolean {
+export function isPiiRedactionEnabled(
+  request: Request,
+  env: WorkerEnv,
+  policyOverride?: boolean,
+): boolean {
   const headerValue = request.headers.get("X-EdgeGate-PII-Redaction")?.trim().toLowerCase();
   if (headerValue) {
     if (headerValue === "false" || headerValue === "off" || headerValue === "0") {
@@ -219,6 +223,10 @@ export function isPiiRedactionEnabled(request: Request, env: WorkerEnv): boolean
     if (headerValue === "true" || headerValue === "on" || headerValue === "1") {
       return true;
     }
+  }
+
+  if (typeof policyOverride === "boolean") {
+    return policyOverride;
   }
 
   const envValue = env.PII_REDACTION_ENABLED?.trim().toLowerCase();

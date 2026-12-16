@@ -21,10 +21,13 @@ import type {
   AnalyticsOverviewResponse,
   AnalyticsWindow,
   CacheStatus,
+  PolicyResponse,
 } from "@/lib/types";
+import { PolicyEditor } from "./PolicyEditor";
 
 interface AnalyticsDashboardProps {
   initialData: AnalyticsOverviewResponse;
+  initialPolicy: PolicyResponse;
 }
 
 const WINDOWS: { value: AnalyticsWindow; label: string }[] = [
@@ -77,7 +80,11 @@ function StatusBadge({ status }: { status: number }) {
   return <span className="tabular-nums text-xs font-medium text-rose-400">{status}</span>;
 }
 
-export function AnalyticsDashboard({ initialData }: AnalyticsDashboardProps) {
+export function AnalyticsDashboard({
+  initialData,
+  initialPolicy,
+}: AnalyticsDashboardProps) {
+  const [activeTab, setActiveTab] = useState<"analytics" | "policies">("analytics");
   const [data, setData] = useState<AnalyticsOverviewResponse>(initialData);
   const [window, setWindow] = useState<AnalyticsWindow>(initialData.summary.window);
   const [cacheFilter, setCacheFilter] = useState<CacheStatus | "ALL">("ALL");
@@ -155,35 +162,69 @@ export function AnalyticsDashboard({ initialData }: AnalyticsDashboardProps) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1">
-            {WINDOWS.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => handleWindowChange(item.value)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                  window === item.value
-                    ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+            <button
+              type="button"
+              onClick={() => setActiveTab("analytics")}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                activeTab === "analytics"
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Analytics
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("policies")}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                activeTab === "policies"
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Guardrails & Rate Limits
+            </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => refresh(window)}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
+          {activeTab === "analytics" && (
+            <>
+              <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1">
+                {WINDOWS.map((item) => (
+                  <button
+                    key={item.value}
+                    type="button"
+                    onClick={() => handleWindowChange(item.value)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                      window === item.value
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => refresh(window)}
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+                Refresh
+              </button>
+            </>
+          )}
         </div>
       </header>
+
+      {activeTab === "policies" ? (
+        <PolicyEditor initialPolicy={initialPolicy} />
+      ) : (
+        <>
 
       {/* KPI Grid */}
       <section className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -404,6 +445,8 @@ export function AnalyticsDashboard({ initialData }: AnalyticsDashboardProps) {
           </table>
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

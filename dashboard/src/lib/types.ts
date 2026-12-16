@@ -58,3 +58,32 @@ export interface AnalyticsOverviewResponse {
   logs: RequestLogRow[];
   source?: "worker" | "demo";
 }
+
+export type PromptInjectionMode = "block" | "warn" | "off";
+
+export interface TenantPolicyConfig {
+  tenantId: string;
+  piiRedactionEnabled: boolean;
+  promptInjectionMode: PromptInjectionMode;
+  promptInjectionThreshold: number;
+  rpmLimit: number;
+  tpmLimit: number;
+  monthlyRequestQuota: number | null;
+  monthlyTokenQuota: number | null;
+  updatedAt: number;
+  isDefault: boolean;
+}
+
+export interface PolicyUpdatePayload {
+  piiRedactionEnabled: boolean;
+  promptInjectionMode: PromptInjectionMode;
+  promptInjectionThreshold: number;
+  rpmLimit: number;
+  tpmLimit: number;
+  monthlyRequestQuota: number | null;
+  monthlyTokenQuota: number | null;
+}
+
+export interface PolicyResponse extends TenantPolicyConfig {
+  source: "worker" | "demo";
+}

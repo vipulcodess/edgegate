@@ -270,3 +270,26 @@ export interface ChatCompletionRequest {
   top_p?: number;
   [key: string]: unknown;
 }
+
+export interface TenantPolicyConfig {
+  tenantId: string;
+  piiRedactionEnabled: boolean;
+  promptInjectionMode: PromptInjectionMode;
+  promptInjectionThreshold: number;
+  rpmLimit: number;
+  tpmLimit: number;
+  monthlyRequestQuota: number | null;
+  monthlyTokenQuota: number | null;
+  updatedAt: number;
+  isDefault: boolean;
+}
+
+export interface TenantPolicyUpdateInput {
+  piiRedactionEnabled?: boolean;
+  promptInjectionMode?: PromptInjectionMode;
+  promptInjectionThreshold?: number;
+  rpmLimit?: number;
+  tpmLimit?: number;
+  monthlyRequestQuota?: number | null;
+  monthlyTokenQuota?: number | null;
+}

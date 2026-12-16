@@ -41,6 +41,7 @@ import {
   extractUsageFromBody,
   scheduleRequestLog,
 } from "../logging/d1-logger";
+import { getEffectiveTenantPolicy } from "../policies/service";
 import { applyRateLimitHeaders, checkTenantRateLimit } from "../ratelimit/limiter";
 import {
   applyTelemetryHeaders,
@@ -336,10 +337,14 @@ export async function handleChatCompletions(
     );
   }
 
+  const tenantPolicy = await getEffectiveTenantPolicy(env, tenantId);
+  const effectiveRpmLimit = tenantPolicy.isDefault ? auth.quotas.rpmLimit : tenantPolicy.rpmLimit;
+  const effectiveTpmLimit = tenantPolicy.isDefault ? auth.quotas.tpmLimit : tenantPolicy.tpmLimit;
+
   const rateLimit = await checkTenantRateLimit(request, env, parsed.data, {
     tenantId,
-    rpmLimit: auth.quotas.rpmLimit,
-    tpmLimit: auth.quotas.tpmLimit,
+    rpmLimit: effectiveRpmLimit,
+    tpmLimit: effectiveTpmLimit,
   });
   if (rateLimit && !rateLimit.allowed) {
     await scheduleRequestLog(
@@ -376,13 +381,22 @@ export async function handleChatCompletions(
     );
   }
 
-  const piiResult = isPiiRedactionEnabled(request, env)
+  const piiResult = isPiiRedactionEnabled(request, env, tenantPolicy.piiRedactionEnabled)
     ? redactChatCompletionRequest(parsed.data)
     : { payload: parsed.data, summary: createNoopPiiSummary() };
   const sanitizedRequest = piiResult.payload;
   const piiSummary = piiResult.summary;
 
-  const injectionSummary = await evaluatePromptInjection(request, sanitizedRequest, env, apiKey);
+  const injectionSummary = await evaluatePromptInjection(
+    request,
+    sanitizedRequest,
+    env,
+    apiKey,
+    {
+      mode: tenantPolicy.promptInjectionMode,
+      threshold: tenantPolicy.promptInjectionThreshold,
+    },
+  );
   if (injectionSummary.action === "blocked") {
     console.warn(
       JSON.stringify({

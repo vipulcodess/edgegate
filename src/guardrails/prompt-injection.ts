@@ -260,11 +260,12 @@ function analyzeText(
 
 /**
  * Resolves the prompt-injection guardrail mode.
- * Header `X-EdgeGate-Injection-Mode` overrides `env.PROMPT_INJECTION_MODE`; defaults to `"block"`.
+ * Header `X-EdgeGate-Injection-Mode` overrides `policyMode` and `env.PROMPT_INJECTION_MODE`; defaults to `"block"`.
  */
 export function resolvePromptInjectionMode(
   request: Request,
   env: WorkerEnv,
+  policyMode?: PromptInjectionMode,
 ): PromptInjectionMode {
   const headerValue = request.headers.get("X-EdgeGate-Injection-Mode")?.trim().toLowerCase();
   if (headerValue) {
@@ -277,6 +278,10 @@ export function resolvePromptInjectionMode(
     if (headerValue === "block") {
       return "block";
     }
+  }
+
+  if (policyMode === "off" || policyMode === "warn" || policyMode === "block") {
+    return policyMode;
   }
 
   const envValue = env.PROMPT_INJECTION_MODE?.trim().toLowerCase();
@@ -293,9 +298,24 @@ export function resolvePromptInjectionMode(
 /**
  * Resolves the detection score threshold in `[0.1, 1.0]`. Defaults to `0.65`.
  */
-export function resolvePromptInjectionThreshold(request: Request, env: WorkerEnv): number {
-  const raw =
-    request.headers.get("X-EdgeGate-Injection-Threshold") ?? env.PROMPT_INJECTION_THRESHOLD;
+export function resolvePromptInjectionThreshold(
+  request: Request,
+  env: WorkerEnv,
+  policyThreshold?: number,
+): number {
+  const headerRaw = request.headers.get("X-EdgeGate-Injection-Threshold");
+  if (headerRaw) {
+    const parsedHeader = Number.parseFloat(headerRaw);
+    if (Number.isFinite(parsedHeader)) {
+      return Math.min(1, Math.max(0.1, parsedHeader));
+    }
+  }
+
+  if (typeof policyThreshold === "number" && Number.isFinite(policyThreshold)) {
+    return Math.min(1, Math.max(0.1, policyThreshold));
+  }
+
+  const raw = env.PROMPT_INJECTION_THRESHOLD;
   if (!raw) {
     return DEFAULT_THRESHOLD;
   }
@@ -383,9 +403,13 @@ export async function evaluatePromptInjection(
   payload: ChatCompletionRequest,
   env: WorkerEnv,
   apiKey?: string,
+  policyOverride?: {
+    mode?: PromptInjectionMode;
+    threshold?: number;
+  },
 ): Promise<PromptInjectionSummary> {
-  const mode = resolvePromptInjectionMode(request, env);
-  const threshold = resolvePromptInjectionThreshold(request, env);
+  const mode = resolvePromptInjectionMode(request, env, policyOverride?.mode);
+  const threshold = resolvePromptInjectionThreshold(request, env, policyOverride?.threshold);
 
   if (mode === "off") {
     return createNoopPromptInjectionSummary(mode, threshold);
