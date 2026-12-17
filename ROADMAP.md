@@ -14,5 +14,5 @@
 - [x] **Day 43:** Integrate Clerk Auth + Orgs + API key issuance & plan-tier quota enforcement.
 - [x] **Day 44:** Scaffold Next.js analytics dashboard showing request logs, cache hit-rate, USD saved, and p50/p95 latency.
 - [x] **Day 45:** Add guardrail rule & rate-limit policy editor UI in Next.js synced to Worker config.
-- [ ] **Day 46:** Write Worker integration tests (streaming, caching, rate limits, PII redaction) and deploy Worker + dashboard.
+- [x] **Day 46:** Write Worker integration tests (streaming, caching, rate limits, PII redaction) and deploy Worker + dashboard.
 - [ ] **Day 47:** Polish `README.md` with architecture diagram, cURL/SDK quickstart, and latency/cache benchmark notes.
